@@ -104,8 +104,8 @@ fn can_insert(app: &PhotocraftApp) -> bool {
 pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let (mut family, mut style) = face(app);
     let can = can_insert(app);
-    let families = type_tool::families();
-    let styles = type_tool::styles(&family);
+    let families = type_tool::families_unless_scanning();
+    let styles = type_tool::styles_unless_scanning(&family);
     let out =
         GlyphsPanel::new(tl!("Glyphs"), &PhotoGlyphs, Bind::bound(&mut family), Bind::bound(&mut style), Bind::bound(&mut app.ui.type_panels.glyph_settings))
             .families(&families)
@@ -159,7 +159,16 @@ mod tests {
         app.run("type.create", json!({"x": 10, "y": 60, "text": "ab"})).unwrap();
         app.sync_views();
         let layer = app.session.active().unwrap().active_layer.unwrap().0;
-        app.ui.text_edit = Some(crate::state::TextEdit { layer, document: None, caret: 2, anchor: 2, session: "glyphs".into(), created: false, mask: false });
+        app.ui.text_edit = Some(crate::state::TextEdit {
+            layer,
+            document: None,
+            caret: 2,
+            anchor: 2,
+            session: "glyphs".into(),
+            created: false,
+            mask: false,
+            mask_start_mode: None,
+        });
         assert!(insert(&mut app, "→"));
         assert!(insert(&mut app, "€"));
         assert_eq!(text_of_active(&app), "ab→€");

@@ -8,7 +8,8 @@
 //! selected component.
 
 use egui::{Event, Key};
-use photocraft_doc::{Path, PathOp};
+use photocraft_doc::{FillRule, Path, PathOp};
+use photocraft_engine::{EngineError, Result as EngineResult};
 use photocraft_geom::Point;
 use serde_json::json;
 
@@ -16,7 +17,8 @@ use crate::PhotocraftApp;
 use crate::direct_select::{DirectSelection, PathRef, active_paths};
 use crate::state::Tool;
 
-/// The `pen_path_op` value of an operation (`Join` belongs to its component's first subpath).
+/// The Path Operations value of an operation, as the tools store it (`Join` belongs to its
+/// component's first subpath; `pen_path_mode_op` and `shape_path_op` use the same names).
 fn op_value(op: PathOp) -> &'static str {
     match op {
         PathOp::Combine | PathOp::Join => "combine",
@@ -36,17 +38,28 @@ fn target(app: &PhotocraftApp) -> Option<(PathRef, Path)> {
 /// the saved path is no longer the target, so the press and drag act on the shape (#13270).
 /// A press on one of the saved path's components keeps it targeted.
 pub(crate) fn untarget_saved_path_off(app: &mut PhotocraftApp, at: [f64; 2], tol: f64) {
-    if let Some((PathRef::Saved(_), path)) = target(app)
-        && component_at(&path, at, tol).is_none()
+    if let Some((r @ PathRef::Saved(_), path)) = target(app)
+        && component_at(r, &path, at, tol).is_none()
     {
         app.ui.selected_path = None;
     }
 }
 
+/// Whether a press at `at` lands on a component of the path Path Selection already selects in.
+pub(crate) fn on_target(app: &PhotocraftApp, at: [f64; 2], tol: f64) -> bool {
+    target(app).is_some_and(|(r, path)| lands_on(r, &path, at, tol))
+}
+
+/// Whether a press at `at` lands on a component of `path`, which `r` names; one in a component's hole does not.
+pub(crate) fn lands_on(r: PathRef, path: &Path, at: [f64; 2], tol: f64) -> bool {
+    component_at(r, path, at, tol).is_some()
+}
+
 /// The selected components: their path and the first subpath of each, in order. With Direct
 /// Selection, the components that have a selected anchor (#13219), on whichever path its marquee
 /// reached. `None` with nothing selected, a selection on a path that is gone or locked, or another
-/// tool (they show no selection, so they act on none).
+/// tool (they show no selection, so they act on none), except during a press
+/// that lent Path Selection (`DirectSelection::lent`).
 pub(crate) fn selected(app: &PhotocraftApp) -> Option<(PathRef, Path, Vec<usize>)> {
     let (r, path) = selection_target(app)?;
     let components = path.components();
@@ -60,10 +73,10 @@ pub(crate) fn selected(app: &PhotocraftApp) -> Option<(PathRef, Path, Vec<usize>
 /// The path the component selection is on, when it may be acted on: the checks `selected` makes
 /// before it works out the components.
 fn selection_target(app: &PhotocraftApp) -> Option<(PathRef, Path)> {
-    if !matches!(app.ui.tool, Tool::PathSelection | Tool::DirectSelection) {
+    let sel = &app.ui.direct_selection;
+    if !sel.lent && !matches!(app.ui.tool, Tool::PathSelection | Tool::DirectSelection) {
         return None;
     }
-    let sel = &app.ui.direct_selection;
     if !crate::direct_select::still_valid(app, sel) {
         return None;
     }
@@ -77,9 +90,15 @@ pub(crate) fn deselect_components(app: &mut PhotocraftApp) {
     app.ui.direct_selection = DirectSelection::default();
 }
 
+/// The [`selected`] components a Path Operations pick acts on: none during a press that lent Path Selection, whose tool
+/// keeps the pick for its next path (#25463).
+fn operated(app: &PhotocraftApp) -> Option<(PathRef, Path, Vec<usize>)> {
+    selected(app).filter(|_| !app.ui.direct_selection.lent)
+}
+
 /// The operation every selected component has, for the menu's icon; `None` when they differ.
 pub(crate) fn selected_op(app: &PhotocraftApp) -> Option<&'static str> {
-    let (_, path, heads) = selected(app)?;
+    let (_, path, heads) = operated(app)?;
     let mut ops = heads.iter().filter(|h| **h < path.subpaths.len()).map(|h| op_value(path.effective_op(*h)));
     let first = ops.next()?;
     ops.all(|o| o == first).then_some(first)
@@ -92,12 +111,12 @@ pub(crate) fn selected_op(app: &PhotocraftApp) -> Option<&'static str> {
 /// component always combines (it is what the others act on), so it keeps its operation.
 pub(crate) fn set_op(app: &mut PhotocraftApp, op: &str) -> Result<(), String> {
     if op == "newLayer" {
-        *crate::vector_ui::path_op_field(app) = op.into();
+        crate::vector_ui::set_path_op(app, op);
         return Ok(());
     }
-    let selection = selected(app);
+    let selection = operated(app);
     if !(app.ui.tool == Tool::PathSelection && selection.is_some()) {
-        *crate::vector_ui::path_op_field(app) = op.into();
+        crate::vector_ui::set_path_op(app, op);
     }
     let Some((r, path, heads)) = selection else { return Ok(()) };
     let heads: Vec<usize> = heads.into_iter().filter(|h| *h != 0).collect();
@@ -115,17 +134,34 @@ pub(crate) fn set_op(app: &mut PhotocraftApp, op: &str) -> Result<(), String> {
 }
 
 fn run_selected_command(app: &mut PhotocraftApp, id: &str, params: serde_json::Value) -> Result<(), String> {
+    run_keeping_selection(app, |app| app.run(id, params))
+}
+
+/// Runs `run`, a command on the selected components' path, and keeps the selection on the
+/// revision it made.
+fn run_keeping_selection(app: &mut PhotocraftApp, run: impl FnOnce(&mut PhotocraftApp) -> Result<serde_json::Value, String>) -> Result<(), String> {
     let selection = std::mem::take(&mut app.ui.direct_selection);
-    let result = app.run(id, params);
+    let result = run(app);
     if result.is_ok() || crate::direct_select::still_valid(app, &selection) {
         crate::direct_select::keep_after_command(app, selection);
     }
     result.map(|_| ())
 }
 
+/// Runs `run`, a move of the path `r` the selected components are on, and keeps them selected:
+/// the selection is rebound to the move's revision and re-signed, as the geometry changed (the
+/// signature must hash the moved path, not the press-time one), so later unrelated edits keep it.
+pub(crate) fn run_move(app: &mut PhotocraftApp, r: PathRef, run: impl FnOnce(&mut PhotocraftApp) -> Result<serde_json::Value, String>) -> Result<(), String> {
+    let moved = run_keeping_selection(app, run);
+    if moved.is_ok() {
+        app.ui.direct_selection.signature = crate::direct_select::path_of(app, &r).map(|p| selection_signature(&p));
+    }
+    moved
+}
+
 /// The component of `path` under `at`: on its outline within `tol`, else inside it. The frontmost
-/// (last) component wins.
-fn component_at(path: &Path, at: [f64; 2], tol: f64) -> Option<std::ops::Range<usize>> {
+/// (last) component wins. A layer's path (`r`) fills its open subpaths as if closed, so their inside counts too.
+fn component_at(r: PathRef, path: &Path, at: [f64; 2], tol: f64) -> Option<std::ops::Range<usize>> {
     let components = path.components();
     if let Some(hit) = photocraft_vector::edit::hit(path, Point::new(at[0], at[1]), tol, &[]) {
         let s = match hit {
@@ -136,28 +172,32 @@ fn component_at(path: &Path, at: [f64; 2], tol: f64) -> Option<std::ops::Range<u
         return components.into_iter().find(|c| c.contains(&s));
     }
     components.into_iter().rev().find(|c| {
-        // Even-odd over the component's flattened subpaths: a hole in it is not inside.
-        let crossings: usize = path
+        // The path's fill rule over the component's flattened subpaths, as it is drawn: a hole in it is not inside.
+        let (crossings, winding) = path
             .subpaths
             .get(c.clone())
             .unwrap_or_default()
             .iter()
-            .filter(|s| s.closed)
+            .filter(|s| s.closed || matches!(r, PathRef::Layer(_)))
             .map(|s| crossings(&photocraft_vector::flatten::flatten_subpath(s, 0.25).pts, at))
-            .sum();
-        crossings % 2 == 1
+            .fold((0, 0), |(n, w), (crossings, winding)| (n + crossings, w + winding));
+        match path.fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => crossings % 2 == 1,
+        }
     })
 }
 
-/// How many edges of the closed polygon `pts` a ray from `at` to the right crosses.
-fn crossings(pts: &[(f64, f64)], at: [f64; 2]) -> usize {
+/// How many edges of the closed polygon `pts` a ray from `at` to the right crosses, and its winding number round `at`.
+fn crossings(pts: &[(f64, f64)], at: [f64; 2]) -> (usize, i32) {
     let n = pts.len();
     (0..n)
-        .filter(|&i| {
-            let (Some(&(xi, yi)), Some(&(xj, yj))) = (pts.get(i), pts.get((i + 1) % n)) else { return false };
-            (yi > at[1]) != (yj > at[1]) && at[0] < (xj - xi) * (at[1] - yi) / (yj - yi) + xi
+        .filter_map(|i| {
+            let (&(xi, yi), &(xj, yj)) = (pts.get(i)?, pts.get((i + 1) % n)?);
+            let crosses = (yi > at[1]) != (yj > at[1]) && at[0] < (xj - xi) * (at[1] - yi) / (yj - yi) + xi;
+            crosses.then_some(if yj > yi { 1 } else { -1 })
         })
-        .count()
+        .fold((0, 0), |(n, w), step| (n + 1, w + step))
 }
 
 /// The structure a component selection's indices address: per-subpath identity (knot count and
@@ -205,24 +245,24 @@ pub(crate) fn press_tolerance(app: &PhotocraftApp) -> f64 {
 pub(crate) fn over_component(app: &PhotocraftApp, at: [f64; 2]) -> bool {
     let tol = press_tolerance(app);
     app.session.active().is_some_and(|st| crate::vector_ui::pick_shape_at(&st.doc, at, tol).is_some())
-        || target(app).is_some_and(|(_, path)| component_at(&path, at, tol).is_some())
+        || target(app).is_some_and(|(r, path)| component_at(r, &path, at, tol).is_some())
 }
 
 /// Path Selection's press at `at`: selects the component there (⇧ adds or removes it). Pressing a
 /// selected component keeps the selection, so the drag moves all of it; pressing off every
-/// component deselects, unless ⇧ is held.
-pub(crate) fn press(app: &mut PhotocraftApp, at: [f64; 2], shift: bool) {
+/// component deselects, unless ⇧ is held. Whether the press landed on a component selected before it.
+pub(crate) fn press(app: &mut PhotocraftApp, at: [f64; 2], shift: bool) -> bool {
     let tol = press_tolerance(app);
     let Some((r, path)) = target(app) else {
         app.ui.direct_selection = DirectSelection::default();
-        return;
+        return false;
     };
     let current = selected(app).filter(|(sr, ..)| *sr == r).map(|(.., heads)| heads).unwrap_or_default();
-    let Some(hit) = component_at(&path, at, tol) else {
+    let Some(hit) = component_at(r, &path, at, tol) else {
         if !shift {
             app.ui.direct_selection = DirectSelection::default();
         }
-        return;
+        return false;
     };
     let was_selected = current.contains(&hit.start);
     let heads: Vec<usize> = match (shift, was_selected) {
@@ -232,6 +272,8 @@ pub(crate) fn press(app: &mut PhotocraftApp, at: [f64; 2], shift: bool) {
         (false, false) => vec![hit.start],
     };
     select(app, r, &path, &heads);
+    app.ui.direct_selection.lent = crate::direct_select::lender(app.ui.tool);
+    was_selected
 }
 
 /// Selects the components of `path` (on `r`) that start at `heads`; none deselects.
@@ -268,18 +310,19 @@ pub(crate) fn copies(app: &PhotocraftApp) -> bool {
 }
 
 /// Edit › Copy with components selected: copies them (`path.copyComponents`), not the layer.
-pub(crate) fn copy(app: &mut PhotocraftApp) -> Result<serde_json::Value, String> {
-    let (r, _, heads) = selected(app).filter(|(r, ..)| !matches!(r, PathRef::TypePath(_))).ok_or(tl!("no path components are selected"))?;
+pub(crate) fn copy(app: &mut PhotocraftApp) -> EngineResult<serde_json::Value> {
+    let (r, _, heads) =
+        selected(app).filter(|(r, ..)| !matches!(r, PathRef::TypePath(_))).ok_or_else(|| EngineError::Other(tl!("no path components are selected").into()))?;
     let mut params = r.params(app);
     params["subpaths"] = json!(heads);
     // An image copied in another app before now is older than these components: read it first, so
     // Paste does not take it for a newer copy. A failed read leaves nothing to order against, but
     // a pixel Copy job still running finishes after these components and would win Paste: wait.
     if let Some(why) = app.session.clipboard_busy() {
-        return Err(why);
+        return Err(EngineError::Other(why));
     }
     let _ = app.import_os_clipboard();
-    app.run("path.copyComponents", params)
+    app.run_typed("path.copyComponents", params)
 }
 
 /// Does Edit › Paste add copied path components: they were copied after any pixels, a document is
@@ -294,17 +337,17 @@ pub(crate) fn pastes(app: &PhotocraftApp) -> bool {
 /// reference application. On a shape layer they become more of its components, not a new layer.
 /// A locked or hidden layer path and a Type Path refuse them rather than handing them to the Work
 /// Path.
-pub(crate) fn paste(app: &mut PhotocraftApp) -> Result<serde_json::Value, String> {
+pub(crate) fn paste(app: &mut PhotocraftApp) -> EngineResult<serde_json::Value> {
     let r = match target(app) {
-        Some((PathRef::TypePath(_), _)) => return Err(tl!("a Type Path takes no pasted components").into()),
+        Some((PathRef::TypePath(_), _)) => return Err(EngineError::Other(tl!("a Type Path takes no pasted components").into())),
         Some((r, _)) if r != PathRef::Work => r,
         _ if app.ui.selected_path.as_deref() != Some("work") && uneditable_layer_path(app) => {
-            return Err(tl!("the active layer's path is locked or hidden").into());
+            return Err(EngineError::Other(tl!("the active layer's path is locked or hidden").into()));
         }
         _ => PathRef::Work,
     };
     let params = r.params(app);
-    let result = app.run("path.pasteComponents", params)?;
+    let result = app.run_typed("path.pasteComponents", params)?;
     let heads: Vec<usize> = result.get("subpaths").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     if let Some(path) = crate::direct_select::path_of(app, &r).map(std::borrow::Cow::into_owned) {
         select(app, r, &path, &heads);
@@ -326,19 +369,40 @@ fn uneditable_layer_path(app: &PhotocraftApp) -> bool {
 /// instead, which keeps a live rectangle or ellipse live.
 pub(crate) fn move_selected(app: &mut PhotocraftApp, d: [f64; 2]) -> Option<Result<(), String>> {
     let (r, _) = moving_selected(app)?;
+    move_selected_with(app, d, move |app, id, mut params| {
+        if drags_as_paths(app, r) {
+            params["stepName"] = json!(DRAG_PATHS);
+        }
+        app.run(id, params)
+    })
+}
+
+/// [`move_selected`], with `run` running its command: an arrow-key nudge runs it as part of its
+/// run of nudges (`nudge_bundle`).
+pub(crate) fn move_selected_with(
+    app: &mut PhotocraftApp,
+    d: [f64; 2],
+    run: impl FnOnce(&mut PhotocraftApp, &str, serde_json::Value) -> Result<serde_json::Value, String>,
+) -> Option<Result<(), String>> {
+    let (r, _) = moving_selected(app)?;
     let mut params = r.params(app);
     params["anchors"] = json!(app.ui.direct_selection.anchors);
     params["move"] = json!(d);
-    if drags_as_paths(app, r) {
-        params["stepName"] = json!(DRAG_PATHS);
+    Some(run_move(app, r, |app| run(app, "path.moveAnchors", params)))
+}
+
+/// Gives back `selection`, taken out of the app before a move of the whole path, as
+/// [`run_selected_command`] does for a move of some of it: re-signed for the moved path when the
+/// move worked. Without it the next press finds nothing selected and a repeated drag of the same
+/// components acts differently (⇧'s lock needs a selected component).
+pub(crate) fn keep_selection_after_move(app: &mut PhotocraftApp, mut selection: DirectSelection, moved: bool) {
+    if moved {
+        let Some(r) = selection.target else { return };
+        selection.signature = crate::direct_select::path_of(app, &r).map(|p| selection_signature(&p));
+    } else if !crate::direct_select::still_valid(app, &selection) {
+        return;
     }
-    let moved = run_selected_command(app, "path.moveAnchors", params);
-    if moved.is_ok() {
-        // The geometry changed: re-sign the selection, so later unrelated edits keep it (the
-        // signature must hash the moved path, not the press-time one).
-        app.ui.direct_selection.signature = crate::direct_select::path_of(app, &r).map(|p| selection_signature(&p));
-    }
-    Some(moved)
+    crate::direct_select::keep_after_command(app, selection);
 }
 
 /// Path Selection's ⌥-drag by `d` (#13280): copies of the selected components, moved by `d`, go
@@ -408,8 +472,8 @@ pub(crate) fn drags_as_paths(app: &PhotocraftApp, r: PathRef) -> bool {
 
 /// `path` after an ⌥-drag by `d` pressed at `at` with no component selected: the component under `at` within `tol` is
 /// copied, as the release copies it once it has selected that component (#13280). `None` off every component.
-pub(crate) fn duplicated_at(path: &Path, at: [f64; 2], tol: f64, d: [f64; 2]) -> Option<Path> {
-    let hit = component_at(path, at, tol)?;
+pub(crate) fn duplicated_at(r: PathRef, path: &Path, at: [f64; 2], tol: f64, d: [f64; 2]) -> Option<Path> {
+    let hit = component_at(r, path, at, tol)?;
     let anchors: Vec<[usize; 2]> = hit.flat_map(|s| (0..path.subpaths.get(s).map_or(0, |sp| sp.knots.len())).map(move |k| [s, k])).collect();
     let mut copied = path.clone();
     photocraft_vector::edit::duplicate_subpaths(&mut copied, &anchors, d).ok()?;
@@ -511,6 +575,10 @@ mod tests;
 #[cfg(test)]
 #[path = "path_selection_enter_escape_tests.rs"]
 mod path_selection_enter_escape_tests;
+
+#[cfg(test)]
+#[path = "path_selection_nudge_tests.rs"]
+mod path_selection_nudge_tests;
 
 #[cfg(test)]
 #[path = "path_selection_delete_key_tests.rs"]
